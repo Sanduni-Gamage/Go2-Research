@@ -1,0 +1,24 @@
+{
+  "checkpoint": "/home/anyone/projects/isaac/IsaacLab/logs/rsl_rl/unitree_go2_outdoor/2026-06-14_02-48-38_SUCCESS_run15_optionC/model_251350.pt",
+  "config": {
+    "num_envs": 50,
+    "steps": 1000,
+    "task": "Isaac-Velocity-MixedOutdoor-Unitree-Go2-Play-v0",
+    "deterministic": true,
+    "dr_noise": false,
+    "curriculum": false
+  },
+  "episodes_completed": 50,
+  "falls": 3,
+  "timeouts": 47,
+  "fall_rate": 0.06,
+  "timeout_rate": 0.94,
+  "mean_episode_reward": 83.35620636725668,
+  "std_episode_reward": 32.17949696926989,
+  "mean_episode_length": 961.24,
+  "max_episode_length": 1000,
+  "min_episode_length": 20,
+  "mean_step_reward_overall": 0.0867847427725792,
+  "summed_reward_per_env_mean": 86.78475952148438,
+  "wall_time_s": 43.57606569095515
+}

@@ -1,0 +1,97 @@
+--- algorithms/ppo.py.original	2026-05-10 19:29:29.932729539 +1200
++++ algorithms/ppo.py	2026-05-12 15:19:37.756291678 +1200
+@@ -199,6 +199,14 @@
+         mean_rnd_loss = 0 if self.rnd else None
+         # Symmetry loss
+         mean_symmetry_loss = 0 if self.symmetry else None
++        # DEBUG INSTRUMENTATION — tracks anomalies that precede the std>=0 crash cascade
++        max_value_loss_seen = 0.0
++        max_grad_norm_pre_clip = 0.0
++        max_abs_action_seen = 0.0
++        max_abs_return_seen = 0.0
++        skip_loss_count = 0
++        skip_grad_count = 0
++        total_minibatches = 0
+ 
+         # Get mini batch generator
+         if self.policy.is_recurrent:
+@@ -312,6 +320,23 @@
+ 
+             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
+ 
++            total_minibatches += 1
++            with torch.no_grad():
++                vl = value_loss.detach().item()
++                if vl == vl and vl > max_value_loss_seen:  # NaN-safe max
++                    max_value_loss_seen = vl
++                aa = actions_batch.detach().abs().max().item()
++                if aa == aa and aa > max_abs_action_seen:
++                    max_abs_action_seen = aa
++                ar = returns_batch.detach().abs().max().item()
++                if ar == ar and ar > max_abs_return_seen:
++                    max_abs_return_seen = ar
++
++            if not torch.isfinite(loss):
++                skip_loss_count += 1
++                self.optimizer.zero_grad(set_to_none=True)
++                continue
++
+             # Symmetry loss
+             if self.symmetry:
+                 # Obtain the symmetric actions
+@@ -372,8 +397,20 @@
+             if self.is_multi_gpu:
+                 self.reduce_parameters()
+ 
+-            # Apply the gradients for PPO
+-            nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
++            # Apply the gradients for PPO — capture pre-clip norm for debug
++            pre_clip_norm = nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
++            pcn = pre_clip_norm.item() if isinstance(pre_clip_norm, torch.Tensor) else float(pre_clip_norm)
++            if pcn == pcn and pcn < float("inf") and pcn > max_grad_norm_pre_clip:
++                max_grad_norm_pre_clip = pcn
++            bad_grad = False
++            for p in self.policy.parameters():
++                if p.grad is not None and not torch.isfinite(p.grad).all():
++                    bad_grad = True
++                    break
++            if bad_grad:
++                skip_grad_count += 1
++                self.optimizer.zero_grad(set_to_none=True)
++                continue
+             self.optimizer.step()
+             # Apply the gradients for RND
+             if self.rnd_optimizer:
+@@ -414,6 +451,32 @@
+         if self.symmetry:
+             loss_dict["symmetry"] = mean_symmetry_loss
+ 
++        # DEBUG fields — surfaced to TensorBoard + stdout via runner
++        loss_dict["max_value_loss"] = max_value_loss_seen
++        loss_dict["max_grad_norm_pre_clip"] = max_grad_norm_pre_clip
++        loss_dict["max_abs_action"] = max_abs_action_seen
++        loss_dict["max_abs_return"] = max_abs_return_seen
++        loss_dict["skip_loss_count"] = float(skip_loss_count)
++        loss_dict["skip_grad_count"] = float(skip_grad_count)
++
++        # Emit stdout alert ONLY on anomalies — avoids log spam in healthy training
++        if (
++            skip_loss_count > 0
++            or skip_grad_count > 0
++            or max_value_loss_seen > 1e6
++            or max_grad_norm_pre_clip > 100.0
++            or max_abs_action_seen > 50.0
++        ):
++            print(
++                f"[PPO DEBUG] max_value_loss={max_value_loss_seen:.3e} "
++                f"max_grad_norm_pre_clip={max_grad_norm_pre_clip:.3e} "
++                f"max_abs_action={max_abs_action_seen:.2f} "
++                f"max_abs_return={max_abs_return_seen:.3e} "
++                f"skipped_loss={skip_loss_count}/{total_minibatches} "
++                f"skipped_grad={skip_grad_count}/{total_minibatches}",
++                flush=True,
++            )
++
+         return loss_dict
+ 
+     def broadcast_parameters(self) -> None:

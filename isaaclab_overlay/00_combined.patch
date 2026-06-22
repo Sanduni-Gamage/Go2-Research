@@ -1,0 +1,766 @@
+diff --git a/source/isaaclab/isaaclab/envs/mdp/observations.py b/source/isaaclab/isaaclab/envs/mdp/observations.py
+index ac502521aa..49c6e7ead6 100644
+--- a/source/isaaclab/isaaclab/envs/mdp/observations.py
++++ b/source/isaaclab/isaaclab/envs/mdp/observations.py
+@@ -19,7 +19,7 @@ from isaaclab.assets import Articulation, RigidObject
+ from isaaclab.managers import SceneEntityCfg
+ from isaaclab.managers.manager_base import ManagerTermBase
+ from isaaclab.managers.manager_term_cfg import ObservationTermCfg
+-from isaaclab.sensors import Camera, Imu, RayCaster, RayCasterCamera, TiledCamera
++from isaaclab.sensors import Camera, Imu, Magnetometer, RayCaster, RayCasterCamera, StereoCamera, TiledCamera
+ 
+ if TYPE_CHECKING:
+     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
+@@ -297,6 +297,53 @@ def height_scan(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg, offset: float
+     return sensor.data.pos_w[:, 2].unsqueeze(1) - sensor.data.ray_hits_w[..., 2] - offset
+ 
+ 
++def lidar_scan(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg, max_range: float = 10.0) -> torch.Tensor:
++    """Lidar scan distances from the given sensor, normalized by max_range.
++
++    Returns the distance from the sensor origin to each ray hit point, normalized
++    to [0, 1] by dividing by max_range. Rays that don't hit anything return 1.0.
++
++    Args:
++        env: The environment.
++        sensor_cfg: The SceneEntity associated with a RayCaster sensor.
++        max_range: Maximum lidar range in meters. Defaults to 10.0.
++
++    Returns:
++        Normalized distances per ray. Shape is (num_envs, num_rays).
++    """
++    sensor: RayCaster = env.scene.sensors[sensor_cfg.name]
++    # sensor pos: (N, 3) -> (N, 1, 3), ray_hits_w: (N, B, 3)
++    sensor_pos = sensor.data.pos_w.unsqueeze(1)
++    distances = torch.norm(sensor.data.ray_hits_w - sensor_pos, dim=-1)
++    return (distances / max_range).clip(0.0, 1.0)
++
++
++def lidar_pointcloud(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg, max_range: float = 10.0) -> torch.Tensor:
++    """Robot-relative XYZ point cloud from a lidar RayCaster sensor.
++
++    Returns the 3D coordinates of each ray hit point relative to the sensor
++    origin, normalized by max_range. Rays that miss (distance >= max_range)
++    are zeroed out.
++
++    Args:
++        env: The environment.
++        sensor_cfg: The SceneEntity associated with a RayCaster sensor.
++        max_range: Maximum lidar range in meters. Defaults to 10.0.
++
++    Returns:
++        Flattened point cloud. Shape is (num_envs, num_rays * 3).
++    """
++    sensor: RayCaster = env.scene.sensors[sensor_cfg.name]
++    # sensor pos: (N, 3) -> (N, 1, 3), ray_hits_w: (N, B, 3)
++    sensor_pos = sensor.data.pos_w.unsqueeze(1)
++    points = sensor.data.ray_hits_w - sensor_pos  # robot-relative XYZ
++    # Mask out max-range misses
++    dist = torch.norm(points, dim=-1, keepdim=True)
++    points = torch.where(dist < max_range * 0.99, points / max_range, torch.zeros_like(points))
++    # Flatten: (N, B, 3) -> (N, B*3)
++    return points.view(env.num_envs, -1)
++
++
+ def body_incoming_wrench(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+     """Incoming spatial wrench on bodies of an articulation in the simulation world frame.
+ 
+@@ -370,6 +417,187 @@ def imu_lin_acc(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg
+     return asset.data.lin_acc_b
+ 
+ 
++def magnetometer_heading(
++    env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("magnetometer")
++) -> torch.Tensor:
++    """Magnetometer sensor reading - magnetic field direction in the sensor's body frame.
++
++    This returns the 3D magnetic field vector transformed into the sensor's local coordinate frame.
++    As the robot rotates, this vector rotates accordingly, providing heading information relative
++    to magnetic north.
++
++    Args:
++        env: The environment.
++        asset_cfg: The SceneEntity associated with a Magnetometer sensor. Defaults to SceneEntityCfg("magnetometer").
++
++    Returns:
++        The magnetic field direction in the sensor frame. Shape is (num_envs, 3).
++    """
++    asset: Magnetometer = env.scene[asset_cfg.name]
++    return asset.data.mag_field_b
++
++
++def magnetometer_heading_2d(
++    env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("magnetometer")
++) -> torch.Tensor:
++    """Magnetometer sensor reading - heading angle (yaw) from magnetic north.
++
++    This computes the heading angle in the horizontal plane using atan2 of the magnetic field
++    components in the sensor's body frame. The angle is measured from the positive X axis
++    (magnetic north) counter-clockwise.
++
++    Args:
++        env: The environment.
++        asset_cfg: The SceneEntity associated with a Magnetometer sensor. Defaults to SceneEntityCfg("magnetometer").
++
++    Returns:
++        The heading angle in radians. Shape is (num_envs, 1).
++    """
++    asset: Magnetometer = env.scene[asset_cfg.name]
++    mag_field_b = asset.data.mag_field_b
++    # Compute heading angle using atan2(y, x) - angle from magnetic north in horizontal plane
++    heading = torch.atan2(mag_field_b[:, 1], mag_field_b[:, 0]).unsqueeze(-1)
++    return heading
++
++
++def stereo_camera_left(
++    env: ManagerBasedEnv,
++    sensor_cfg: SceneEntityCfg = SceneEntityCfg("stereo_camera"),
++    data_type: str = "rgb",
++    normalize: bool = True,
++) -> torch.Tensor:
++    """Left camera image from a stereo camera sensor.
++
++    Args:
++        env: The environment.
++        sensor_cfg: The SceneEntity associated with a StereoCamera sensor. Defaults to SceneEntityCfg("stereo_camera").
++        data_type: The data type to retrieve (e.g., "rgb", "depth", "distance_to_camera"). Defaults to "rgb".
++        normalize: Whether to normalize the images. Defaults to True.
++
++    Returns:
++        The left camera image tensor. Shape depends on data type.
++    """
++    sensor: StereoCamera = env.scene.sensors[sensor_cfg.name]
++    images = sensor.data.left_output[data_type].clone()
++
++    if normalize:
++        if data_type == "rgb":
++            images = images.float() / 255.0
++            mean_tensor = torch.mean(images, dim=(1, 2), keepdim=True)
++            images -= mean_tensor
++        elif "distance_to" in data_type or "depth" in data_type:
++            images[images == float("inf")] = 0
++
++    return images
++
++
++def stereo_camera_right(
++    env: ManagerBasedEnv,
++    sensor_cfg: SceneEntityCfg = SceneEntityCfg("stereo_camera"),
++    data_type: str = "rgb",
++    normalize: bool = True,
++) -> torch.Tensor:
++    """Right camera image from a stereo camera sensor.
++
++    Args:
++        env: The environment.
++        sensor_cfg: The SceneEntity associated with a StereoCamera sensor. Defaults to SceneEntityCfg("stereo_camera").
++        data_type: The data type to retrieve (e.g., "rgb", "depth", "distance_to_camera"). Defaults to "rgb".
++        normalize: Whether to normalize the images. Defaults to True.
++
++    Returns:
++        The right camera image tensor. Shape depends on data type.
++    """
++    sensor: StereoCamera = env.scene.sensors[sensor_cfg.name]
++    images = sensor.data.right_output[data_type].clone()
++
++    if normalize:
++        if data_type == "rgb":
++            images = images.float() / 255.0
++            mean_tensor = torch.mean(images, dim=(1, 2), keepdim=True)
++            images -= mean_tensor
++        elif "distance_to" in data_type or "depth" in data_type:
++            images[images == float("inf")] = 0
++
++    return images
++
++
++def stereo_camera_center(
++    env: ManagerBasedEnv,
++    sensor_cfg: SceneEntityCfg = SceneEntityCfg("stereo_camera"),
++    data_type: str = "rgb",
++    normalize: bool = True,
++) -> torch.Tensor:
++    """Center camera image from a stereo camera sensor (if available).
++
++    This is used for stereo cameras like OAK-D Pro that have a dedicated center RGB camera.
++
++    Args:
++        env: The environment.
++        sensor_cfg: The SceneEntity associated with a StereoCamera sensor. Defaults to SceneEntityCfg("stereo_camera").
++        data_type: The data type to retrieve (e.g., "rgb"). Defaults to "rgb".
++        normalize: Whether to normalize the images. Defaults to True.
++
++    Returns:
++        The center camera image tensor. Shape depends on data type.
++
++    Raises:
++        ValueError: If the stereo camera does not have a center camera enabled.
++    """
++    sensor: StereoCamera = env.scene.sensors[sensor_cfg.name]
++
++    if sensor.data.center_output is None:
++        raise ValueError(
++            f"Stereo camera '{sensor_cfg.name}' does not have a center camera enabled. "
++            "Set enable_center_camera=True in the StereoCameraCfg."
++        )
++
++    images = sensor.data.center_output[data_type].clone()
++
++    if normalize:
++        if data_type == "rgb":
++            images = images.float() / 255.0
++            mean_tensor = torch.mean(images, dim=(1, 2), keepdim=True)
++            images -= mean_tensor
++        elif "distance_to" in data_type or "depth" in data_type:
++            images[images == float("inf")] = 0
++
++    return images
++
++
++def stereo_camera_depth_pair(
++    env: ManagerBasedEnv,
++    sensor_cfg: SceneEntityCfg = SceneEntityCfg("stereo_camera"),
++    data_type: str = "distance_to_camera",
++) -> torch.Tensor:
++    """Concatenated depth images from both stereo cameras.
++
++    Returns the left and right depth images concatenated along the channel dimension,
++    useful for stereo depth estimation algorithms.
++
++    Args:
++        env: The environment.
++        sensor_cfg: The SceneEntity associated with a StereoCamera sensor. Defaults to SceneEntityCfg("stereo_camera").
++        data_type: The depth data type. Defaults to "distance_to_camera".
++
++    Returns:
++        Concatenated depth images. Shape is (num_envs, H, W, 2).
++    """
++    sensor: StereoCamera = env.scene.sensors[sensor_cfg.name]
++
++    left_depth = sensor.data.left_output[data_type]
++    right_depth = sensor.data.right_output[data_type]
++
++    # Replace inf with 0 for consistency
++    left_depth = left_depth.clone()
++    right_depth = right_depth.clone()
++    left_depth[left_depth == float("inf")] = 0
++    right_depth[right_depth == float("inf")] = 0
++
++    # Concatenate along channel dimension
++    return torch.cat([left_depth, right_depth], dim=-1)
++
++
+ def image(
+     env: ManagerBasedEnv,
+     sensor_cfg: SceneEntityCfg = SceneEntityCfg("tiled_camera"),
+diff --git a/source/isaaclab/isaaclab/sensors/__init__.py b/source/isaaclab/isaaclab/sensors/__init__.py
+index 82340483d6..2afb7adfad 100644
+--- a/source/isaaclab/isaaclab/sensors/__init__.py
++++ b/source/isaaclab/isaaclab/sensors/__init__.py
+@@ -39,6 +39,8 @@ from .camera import *  # noqa: F401, F403
+ from .contact_sensor import *  # noqa: F401, F403
+ from .frame_transformer import *  # noqa: F401
+ from .imu import *  # noqa: F401, F403
++from .magnetometer import *  # noqa: F401, F403
+ from .ray_caster import *  # noqa: F401, F403
+ from .sensor_base import SensorBase  # noqa: F401
+ from .sensor_base_cfg import SensorBaseCfg  # noqa: F401
++from .stereo_camera import *  # noqa: F401, F403
+diff --git a/source/isaaclab/isaaclab/terrains/config/__init__.py b/source/isaaclab/isaaclab/terrains/config/__init__.py
+index e14a6c6901..592dfdcae9 100644
+--- a/source/isaaclab/isaaclab/terrains/config/__init__.py
++++ b/source/isaaclab/isaaclab/terrains/config/__init__.py
+@@ -5,4 +5,5 @@
+ 
+ """Pre-defined terrain configurations for the terrain generator."""
+ 
++from .outdoor import *  # noqa: F401
+ from .rough import *  # noqa: F401
+diff --git a/source/isaaclab/isaaclab/terrains/height_field/__init__.py b/source/isaaclab/isaaclab/terrains/height_field/__init__.py
+index 589798cf25..2283b48141 100644
+--- a/source/isaaclab/isaaclab/terrains/height_field/__init__.py
++++ b/source/isaaclab/isaaclab/terrains/height_field/__init__.py
+@@ -36,3 +36,12 @@ from .hf_terrains_cfg import (
+     HfTerrainBaseCfg,
+     HfWaveTerrainCfg,
+ )
++from .hf_custom_terrains_cfg import (
++    HfBushTerrainCfg,
++    HfDirectionalTrenchTerrainCfg,
++    HfForestFloorTerrainCfg,
++    HfLooseRocksTerrainCfg,
++    HfSlopedRoughTerrainCfg,
++    HfSteepTrenchCombinedTerrainCfg,
++    HfSteepWashoutTerrainCfg,
++)
+diff --git a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/__init__.py b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/__init__.py
+index efcbbe7901..618c35f0f1 100644
+--- a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/__init__.py
++++ b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/__init__.py
+@@ -7,6 +7,17 @@ import gymnasium as gym
+ 
+ from . import agents
+ 
++# Inject PointNetActorCritic into rsl_rl runner namespace so that
++# eval("PointNetActorCritic") resolves inside OnPolicyRunner._init_alg().
++try:
++    import rsl_rl.runners.on_policy_runner as _opr_module
++
++    from isaaclab_tasks.manager_based.locomotion.velocity.modules import PointNetActorCritic
++
++    _opr_module.PointNetActorCritic = PointNetActorCritic
++except ImportError:
++    pass  # rsl_rl not installed — skip injection
++
+ ##
+ # Register Gym environments.
+ ##
+@@ -66,3 +77,71 @@ gym.register(
+         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_rough_ppo_cfg.yaml",
+     },
+ )
++
++gym.register(
++    id="Isaac-Velocity-Outdoor-Anymal-C-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:AnymalCOutdoorEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalCOutdoorPrecisionPPORunnerCfg",
++        "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_rough_ppo_cfg.yaml",
++        "skrl_cfg_entry_point": f"{agents.__name__}:skrl_rough_ppo_cfg.yaml",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-Outdoor-Anymal-C-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:AnymalCOutdoorEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalCRoughPPORunnerCfg",
++        "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_rough_ppo_cfg.yaml",
++        "skrl_cfg_entry_point": f"{agents.__name__}:skrl_rough_ppo_cfg.yaml",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-MixedOutdoor-Anymal-C-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:AnymalCMixedOutdoorEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalCRoughPPORunnerCfg",
++        "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_rough_ppo_cfg.yaml",
++        "skrl_cfg_entry_point": f"{agents.__name__}:skrl_rough_ppo_cfg.yaml",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-MixedOutdoor-Anymal-C-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:AnymalCMixedOutdoorEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalCRoughPPORunnerCfg",
++        "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_rough_ppo_cfg.yaml",
++        "skrl_cfg_entry_point": f"{agents.__name__}:skrl_rough_ppo_cfg.yaml",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-Outdoor-Lidar-Anymal-C-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:AnymalCOutdoorLidarEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalCOutdoorLidarPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-Outdoor-Lidar-Anymal-C-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:AnymalCOutdoorLidarEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalCOutdoorLidarPPORunnerCfg",
++    },
++)
+diff --git a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/agents/rsl_rl_ppo_cfg.py b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/agents/rsl_rl_ppo_cfg.py
+index 507f602c3c..be64c60c9a 100644
+--- a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/agents/rsl_rl_ppo_cfg.py
++++ b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/anymal_c/agents/rsl_rl_ppo_cfg.py
+@@ -3,9 +3,16 @@
+ #
+ # SPDX-License-Identifier: BSD-3-Clause
+ 
++from dataclasses import field
++
+ from isaaclab.utils import configclass
+ 
+-from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg, RslRlSymmetryCfg
++from isaaclab_rl.rsl_rl import (
++    RslRlOnPolicyRunnerCfg,
++    RslRlPpoActorCriticCfg,
++    RslRlPpoAlgorithmCfg,
++    RslRlSymmetryCfg,
++)
+ 
+ from isaaclab_tasks.manager_based.locomotion.velocity.mdp.symmetry import anymal
+ 
+@@ -40,6 +47,37 @@ class AnymalCRoughPPORunnerCfg(RslRlOnPolicyRunnerCfg):
+     )
+ 
+ 
++@configclass
++class AnymalCOutdoorPrecisionPPORunnerCfg(AnymalCRoughPPORunnerCfg):
++    """PPO config tuned for precise velocity tracking on outdoor terrains."""
++
++    num_steps_per_env = 48
++    max_iterations = 2500
++    experiment_name = "anymal_c_outdoor_precision"
++    policy = RslRlPpoActorCriticCfg(
++        init_noise_std=1.0,
++        actor_obs_normalization=False,
++        critic_obs_normalization=False,
++        actor_hidden_dims=[1024, 512, 256],
++        critic_hidden_dims=[1024, 512, 256],
++        activation="elu",
++    )
++    algorithm = RslRlPpoAlgorithmCfg(
++        value_loss_coef=1.0,
++        use_clipped_value_loss=True,
++        clip_param=0.2,
++        entropy_coef=0.005,
++        num_learning_epochs=10,
++        num_mini_batches=8,
++        learning_rate=5.0e-4,
++        schedule="adaptive",
++        gamma=0.99,
++        lam=0.95,
++        desired_kl=0.01,
++        max_grad_norm=1.0,
++    )
++
++
+ @configclass
+ class AnymalCFlatPPORunnerCfg(AnymalCRoughPPORunnerCfg):
+     def __post_init__(self):
+@@ -97,3 +135,50 @@ class AnymalCRoughPPORunnerWithSymmetryCfg(AnymalCRoughPPORunnerCfg):
+             use_data_augmentation=True, data_augmentation_func=anymal.compute_symmetric_states
+         ),
+     )
++
++
++@configclass
++class RslRlPpoPointNetActorCriticCfg(RslRlPpoActorCriticCfg):
++    """PPO actor-critic config with PointNet encoder parameters."""
++
++    class_name: str = "PointNetActorCritic"
++    lidar_group_name: str = "lidar"
++    lidar_num_points: int = 2880
++    lidar_latent_dim: int = 128
++
++
++@configclass
++class AnymalCOutdoorLidarPPORunnerCfg(RslRlOnPolicyRunnerCfg):
++    """PPO config for outdoor 3D lidar with PointNet encoder."""
++
++    num_steps_per_env = 48
++    max_iterations = 2500
++    save_interval = 50
++    experiment_name = "anymal_c_outdoor_lidar"
++    obs_groups: dict[str, list[str]] = field(
++        default_factory=lambda: {"policy": ["policy", "lidar"], "critic": ["policy", "lidar"]}
++    )
++    policy = RslRlPpoPointNetActorCriticCfg(
++        init_noise_std=1.0,
++        actor_obs_normalization=False,
++        critic_obs_normalization=False,
++        actor_hidden_dims=[1024, 512, 256],
++        critic_hidden_dims=[1024, 512, 256],
++        activation="elu",
++        lidar_num_points=2880,
++        lidar_latent_dim=128,
++    )
++    algorithm = RslRlPpoAlgorithmCfg(
++        value_loss_coef=1.0,
++        use_clipped_value_loss=True,
++        clip_param=0.2,
++        entropy_coef=0.005,
++        num_learning_epochs=10,
++        num_mini_batches=16,
++        learning_rate=5.0e-4,
++        schedule="adaptive",
++        gamma=0.99,
++        lam=0.95,
++        desired_kl=0.01,
++        max_grad_norm=1.0,
++    )
+diff --git a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py
+index c9766e7d3a..62fb0dc159 100644
+--- a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py
++++ b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py
+@@ -54,3 +54,83 @@ gym.register(
+         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_rough_ppo_cfg.yaml",
+     },
+ )
++
++gym.register(
++    id="Isaac-Velocity-OutdoorFlat-Unitree-Go2-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2OutdoorFlatEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-OutdoorFlat-Unitree-Go2-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2OutdoorFlatEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-OutdoorGentle-Unitree-Go2-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2OutdoorGentleEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-OutdoorGentle-Unitree-Go2-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2OutdoorGentleEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-Outdoor-Unitree-Go2-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2OutdoorEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-Outdoor-Unitree-Go2-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2OutdoorEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-MixedOutdoor-Unitree-Go2-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2MixedOutdoorEnvCfg",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
++
++gym.register(
++    id="Isaac-Velocity-MixedOutdoor-Unitree-Go2-Play-v0",
++    entry_point="isaaclab.envs:ManagerBasedRLEnv",
++    disable_env_checker=True,
++    kwargs={
++        "env_cfg_entry_point": f"{__name__}.outdoor_env_cfg:UnitreeGo2MixedOutdoorEnvCfg_PLAY",
++        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:UnitreeGo2OutdoorPPORunnerCfg",
++    },
++)
+diff --git a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_ppo_cfg.py b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_ppo_cfg.py
+index e0c6afab9e..61df18b2d3 100644
+--- a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_ppo_cfg.py
++++ b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_ppo_cfg.py
+@@ -47,3 +47,39 @@ class UnitreeGo2FlatPPORunnerCfg(UnitreeGo2RoughPPORunnerCfg):
+         self.experiment_name = "unitree_go2_flat"
+         self.policy.actor_hidden_dims = [128, 128, 128]
+         self.policy.critic_hidden_dims = [128, 128, 128]
++
++
++@configclass
++class UnitreeGo2OutdoorPPORunnerCfg(UnitreeGo2RoughPPORunnerCfg):
++    """PPO config tuned for Go2 outdoor terrain training.
++
++    Larger network and more iterations than rough config.
++    2048 envs set in outdoor_env_cfg.py.
++    """
++
++    num_steps_per_env = 48
++    max_iterations = 2500
++    save_interval = 50
++    experiment_name = "unitree_go2_outdoor"
++    policy = RslRlPpoActorCriticCfg(
++        init_noise_std=1.0,
++        actor_obs_normalization=False,
++        critic_obs_normalization=False,
++        actor_hidden_dims=[1024, 512, 256],
++        critic_hidden_dims=[1024, 512, 256],
++        activation="elu",
++    )
++    algorithm = RslRlPpoAlgorithmCfg(
++        value_loss_coef=1.0,
++        use_clipped_value_loss=True,
++        clip_param=0.2,
++        entropy_coef=0.005,
++        num_learning_epochs=10,
++        num_mini_batches=8,
++        learning_rate=5.0e-4,
++        schedule="adaptive",
++        gamma=0.99,
++        lam=0.95,
++        desired_kl=0.01,
++        max_grad_norm=1.0,
++    )
+diff --git a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/mdp/rewards.py b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/mdp/rewards.py
+index 7a1fc12a1d..39cfdcb001 100644
+--- a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/mdp/rewards.py
++++ b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/mdp/rewards.py
+@@ -107,6 +107,21 @@ def track_ang_vel_z_world_exp(
+     return torch.exp(-ang_vel_error / std**2)
+ 
+ 
++def foot_clearance_reward(
++    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, target_height: float, std: float, tanh_mult: float
++) -> torch.Tensor:
++    """Reward swinging feet for clearing a target height off the ground.
++
++    Penalizes feet that are moving laterally (swinging) but not at the target height.
++    Uses tanh of horizontal velocity to only apply during swing phase.
++    """
++    asset = env.scene[asset_cfg.name]
++    foot_z_target_error = torch.square(asset.data.body_pos_w[:, asset_cfg.body_ids, 2] - target_height)
++    foot_velocity_tanh = torch.tanh(tanh_mult * torch.norm(asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2], dim=2))
++    reward = foot_z_target_error * foot_velocity_tanh
++    return torch.exp(-torch.sum(reward, dim=1) / std)
++
++
+ def stand_still_joint_deviation_l1(
+     env, command_name: str, command_threshold: float = 0.06, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+ ) -> torch.Tensor:
+diff --git a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/velocity_env_cfg.py b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/velocity_env_cfg.py
+index 735333f9a4..abd4c5f5bc 100644
+--- a/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/velocity_env_cfg.py
++++ b/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/velocity_env_cfg.py
+@@ -17,7 +17,8 @@ from isaaclab.managers import RewardTermCfg as RewTerm
+ from isaaclab.managers import SceneEntityCfg
+ from isaaclab.managers import TerminationTermCfg as DoneTerm
+ from isaaclab.scene import InteractiveSceneCfg
+-from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
++from isaaclab.sensors import CameraCfg, ContactSensorCfg, MagnetometerCfg, RayCasterCfg, patterns
++from isaaclab.sim import PinholeCameraCfg
+ from isaaclab.terrains import TerrainImporterCfg
+ from isaaclab.utils import configclass
+ from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
+@@ -72,6 +73,60 @@ class MySceneCfg(InteractiveSceneCfg):
+         mesh_prim_paths=["/World/ground"],
+     )
+     contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True)
++    # 2D lidar: 72-beam 360° horizontal ring, 5° resolution, 10 m range
++    lidar = RayCasterCfg(
++        prim_path="{ENV_REGEX_NS}/Robot/base",
++        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 0.1)),
++        ray_alignment="yaw",
++        pattern_cfg=patterns.LidarPatternCfg(
++            channels=1,
++            vertical_fov_range=(-2.0, 2.0),
++            horizontal_fov_range=(-180.0, 180.0),
++            horizontal_res=5.0,
++        ),
++        max_distance=10.0,
++        debug_vis=False,
++        mesh_prim_paths=["/World/ground"],
++    )
++    magnetometer = MagnetometerCfg(
++        prim_path="{ENV_REGEX_NS}/Robot/base",
++        magnetic_field=(1.0, 0.0, 0.0),  # Magnetic north along +X axis
++    )
++    # Stereo cameras (ZED2i style: 120mm baseline, 110 deg HFOV, 720p)
++    # Left camera - centered on robot base
++    camera_left = CameraCfg(
++        prim_path="{ENV_REGEX_NS}/Robot/base/camera_left",
++        offset=CameraCfg.OffsetCfg(
++            pos=(0.3, 0.06, 0.1),  # Front of robot, 60mm left of center (half baseline)
++            rot=(0.5, -0.5, 0.5, -0.5),  # Camera looking forward (ROS convention)
++            convention="ros",
++        ),
++        spawn=PinholeCameraCfg(
++            focal_length=1.93,  # For ~110 deg HFOV at 720p
++            horizontal_aperture=3.6,
++            clipping_range=(0.3, 20.0),
++        ),
++        width=1280,
++        height=720,
++        data_types=["rgb", "distance_to_camera"],
++    )
++    # Right camera - offset by baseline (120mm)
++    camera_right = CameraCfg(
++        prim_path="{ENV_REGEX_NS}/Robot/base/camera_right",
++        offset=CameraCfg.OffsetCfg(
++            pos=(0.3, -0.06, 0.1),  # Front of robot, 60mm right of center (half baseline)
++            rot=(0.5, -0.5, 0.5, -0.5),  # Camera looking forward (ROS convention)
++            convention="ros",
++        ),
++        spawn=PinholeCameraCfg(
++            focal_length=1.93,  # Same as left camera
++            horizontal_aperture=3.6,
++            clipping_range=(0.3, 20.0),
++        ),
++        width=1280,
++        height=720,
++        data_types=["rgb", "distance_to_camera"],
++    )
+     # lights
+     sky_light = AssetBaseCfg(
+         prim_path="/World/skyLight",
+@@ -137,6 +192,17 @@ class ObservationsCfg:
+             noise=Unoise(n_min=-0.1, n_max=0.1),
+             clip=(-1.0, 1.0),
+         )
++        magnetometer = ObsTerm(
++            func=mdp.magnetometer_heading,
++            params={"asset_cfg": SceneEntityCfg("magnetometer")},
++            noise=Unoise(n_min=-0.02, n_max=0.02),
++        )
++        lidar_scan = ObsTerm(
++            func=mdp.lidar_scan,
++            params={"sensor_cfg": SceneEntityCfg("lidar"), "max_range": 10.0},
++            noise=Unoise(n_min=-0.02, n_max=0.02),
++            clip=(0.0, 1.0),
++        )
+ 
+         def __post_init__(self):
+             self.enable_corruption = True
+@@ -318,6 +384,14 @@ class LocomotionVelocityRoughEnvCfg(ManagerBasedRLEnvCfg):
+             self.scene.height_scanner.update_period = self.decimation * self.sim.dt
+         if self.scene.contact_forces is not None:
+             self.scene.contact_forces.update_period = self.sim.dt
++        if self.scene.lidar is not None:
++            self.scene.lidar.update_period = self.decimation * self.sim.dt
++        if self.scene.magnetometer is not None:
++            self.scene.magnetometer.update_period = self.decimation * self.sim.dt
++        if self.scene.camera_left is not None:
++            self.scene.camera_left.update_period = self.decimation * self.sim.dt
++        if self.scene.camera_right is not None:
++            self.scene.camera_right.update_period = self.decimation * self.sim.dt
+ 
+         # check if terrain levels curriculum is enabled - if so, enable curriculum for terrain generator
+         # this generates terrains with increasing difficulty and is useful for training

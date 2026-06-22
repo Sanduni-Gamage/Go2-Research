@@ -1,0 +1,28 @@
+--- algorithms/ppo.py.original	2026-05-10 19:29:29.932729539 +1200
++++ algorithms/ppo.py	2026-05-11 15:34:01.212889199 +1200
+@@ -312,6 +312,10 @@
+ 
+             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
+ 
++            if not torch.isfinite(loss):
++                self.optimizer.zero_grad(set_to_none=True)
++                continue
++
+             # Symmetry loss
+             if self.symmetry:
+                 # Obtain the symmetric actions
+@@ -374,6 +378,14 @@
+ 
+             # Apply the gradients for PPO
+             nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
++            bad_grad = False
++            for p in self.policy.parameters():
++                if p.grad is not None and not torch.isfinite(p.grad).all():
++                    bad_grad = True
++                    break
++            if bad_grad:
++                self.optimizer.zero_grad(set_to_none=True)
++                continue
+             self.optimizer.step()
+             # Apply the gradients for RND
+             if self.rnd_optimizer:
