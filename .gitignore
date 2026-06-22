@@ -1,0 +1,108 @@
+# --- Python virtualenvs (always excluded; never in git) -----------------------
+env_mjlab/
+env_isaaclab/
+venv/
+.venv/
+*.egg-info/
+
+# --- Python cruft -------------------------------------------------------------
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# --- Submodules (these have their own .git/ history) --------------------------
+unitree_rl_lab/
+unitree_rl_mjlab/
+unitree_ros/
+
+# --- Large training artefacts that live elsewhere or in LFS -------------------
+# 200 GB of training-run dirs — never copied into this folder, but guard anyway
+logs/
+*.tfevents.*
+
+# Per-iteration training logs: keep the small/representative ones (run15, run16),
+# exclude the huge dumps. Adjust per-file as needed via `!run<x>.log` overrides.
+run12_rewardfix.log
+run12_terrain_fix.log
+run10_long.log
+run10_gentle_extended.log
+run10_gentle_resume3.log
+run10_gentle_resume.log
+run11_outdoor_resume.log
+run12_continue.log
+run12_patched_v1.log
+
+# Recorded MP4s that are reference-only — promote selected ones via LFS later
+videos/run10_*/
+videos/run11_*/
+videos/run12_continue/
+videos/run12_mixed/
+videos/play_close_run15_final/
+videos/play_followcam_run15_final.log
+followcam_terrains_orchestrator.log
+
+# --- Editor / OS / IDE noise --------------------------------------------------
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+.claude/
+
+# --- Bundled archives (datasets/ is the source of truth) ---------------------
+datasets.zip
+*.zip
+
+# --- Old root-level recorded videos (pre-thesis-final; not cited) ------------
+go2_run*_*.mp4
+
+# --- Incidental / generated logs not worth tracking --------------------------
+mvit_rgb_full.log
+play_run15.log
+play_baseline.log
+gen_*.log
+followcam_terrains_orchestrator.log
+videos/play_followcam_run15_final.log
+videos/*.log
+record_mixed.log
+videos/followcam_terrain_*/rl-video-step-0.log
+eval_train_baseline.log
+eval_train_run15.log
+eval_play_metrics_baseline.log
+eval_play_metrics_run15.log
+datasets/*.log
+
+# --- Earlier-version logs from runs that are NOT thesis-cited ----------------
+run10_outdoor_long.log
+run10_gentle.log
+run10_gentle_resume2.log
+run10_gentle_resume4.log
+run11_outdoor.log
+run12_resume_from_123650.log
+run12_mixed_outdoor.log
+
+# --- Scratch / backup notes ---------------------------------------------------
+gotwooptions.txt
+my-backup.md
+*.bak
+*.pre-reward-fix
+preserved_checkpoints/*.log
+
+# --- Per-terrain followcam logs (videos are LFS-tracked, logs aren't) --------
+videos/followcam_terrain_*.log
+
+# --- Misc ---------------------------------------------------------------------
+*.tmp
+*.bak
+nohup.out
+core.*
+diagnosis/
+restore/
+
+# --- Generated derivative files NOT to be re-tracked --------------------------
+gen_*.log
+batch.log
